@@ -199,8 +199,10 @@ def generate_clip(prompt, out_path):
 # ---------------------------------------------------------------------------
 # Held-priority queue. Order is the Dec 30, 2026 priority queue:
 #   1. SURYAGARH Ep 16 rebuild beats 3-4 (build script staged)
-#   2. Ramayana Ep 36 Clip B (Clip A + voice ready; NO staged build script)
-#   3. SURYAGARH Ep 38 beats (narration ready; NO staged build script)
+#   2. Ramayana Ep 36 Clip B (Clip A + voice ready; build script staged
+#      2026-12-30: ramayana-ep36-work/build_ramayana_ep36.py)
+#   3. SURYAGARH Ep 38 beats (narration ready; build script staged
+#      2026-12-30: ep38-work/build_ep38.py)
 #   4. Daily slate (optional agent-supplied manifest — judgment step)
 # ---------------------------------------------------------------------------
 def held_items():
@@ -270,11 +272,9 @@ def held_items():
                             "close with parallax against the fortress walls. "
                             + CINE + ".")},
             ],
-            # No staged build script exists for Ramayana Ep 36 (checked
-            # 2026-12-30: no build-ramayana*.py, no ep36 work dir). BUILD
-            # reports this as a TODO; clips are still generated + gated so
-            # the episode is ready the moment a build script is staged.
-            "build_script": None,
+            # Build script staged 2026-12-30 (Ep 16 pattern):
+            # ramayana-ep36-work/build_ramayana_ep36.py.
+            "build_script": f"{D}/ramayana-ep36-work/build_ramayana_ep36.py",
             "final_file": f"{D}/ramayana-ep36-2026-12-26.mp4",
             "post": {"key": "ramayana-ep36",
                      "title": "RAMAYANA Episode 36: The Drums of War 🙏 #shorts",
@@ -326,11 +326,10 @@ def held_items():
                             "shot, slow push-in on the shaking doors. " + CINE
                             + ".")},
             ],
-            # No staged build script exists for Ep 38 either (no ep38 work
-            # dir on disk, checked 2026-12-30) — same TODO handling as
-            # Ramayana Ep 36.
-            "build_script": None,
-            "final_file": None,  # set by the future build script
+            # Build script staged 2026-12-30 (Ep 16 pattern):
+            # ep38-work/build_ep38.py; final_file matches its output name.
+            "build_script": f"{D}/ep38-work/build_ep38.py",
+            "final_file": f"{D}/movie-suryagarh-ep38-2026-12-26.mp4",
             "post": {"key": "suryagarh-ep38",
                      "title": "SURYAGARH Episode 38: The Night of the Betrayal ⚔️ #shorts",
                      "description": ("Previously on Suryagarh: the false signal was "
@@ -420,33 +419,91 @@ def build_episode(item, report):
 # ---------------------------------------------------------------------------
 # POST
 # ---------------------------------------------------------------------------
-def post_youtube(item, final_file, dry_run, report):
-    """TODO — no code route exists on this machine.
+def _hashtags(text):
+    return [h.lstrip("#") for h in re.findall(r"#\w+", text or "")][:15]
 
-    Every YouTube upload in this workspace's history (PLAN.md run logs,
-    Nov-Dec 2026) was a live-browser YouTube Studio session run by an
-    agent; there is no YouTube upload CLI in /opt/hatch/bin and no
-    Data-API upload script in the workspace (verified 2026-12-30).
-    Until a code route is provisioned, finished videos are queued in
-    e2e-post-queue.json for the agent/browser step instead of being
-    silently skipped.
-    """
-    return {"status": "todo-no-code-route"}
+
+def _run_upload_module(script, args, report, label):
+    """Run an upload module CLI and parse its one-line JSON status."""
+    try:
+        r = subprocess.run([sys.executable, script] + args,
+                           capture_output=True, text=True, timeout=1800, cwd=D)
+    except Exception as e:
+        report["notes"].append(f"POST {label}: module failed to run ({e})")
+        return {"status": "error", "detail": str(e)}
+    line = ""
+    for ln in (r.stdout or "").strip().splitlines():
+        if ln.strip().startswith("{"):
+            line = ln.strip()
+    try:
+        return json.loads(line)
+    except Exception:
+        tail = ((r.stdout or "") + (r.stderr or ""))[-200:].replace("\n", " ")
+        report["notes"].append(f"POST {label}: unparseable module output: {tail}")
+        return {"status": "error", "detail": tail}
+
+
+def post_youtube(item, final_file, dry_run, report):
+    """YouTube upload via yt_upload.py (YouTube Data API v3, resumable
+    videos.insert) when yt-oauth.json is configured — that file is
+    created once by yt_oauth_setup.py (one-time Google consent). When
+    it is absent, the video stays queued for the browser step
+    (status todo-no-code-route), exactly as before this module existed.
+    A spent daily API quota maps to status quota-queued: the item stays
+    in e2e-post-queue.json and a later run retries it."""
+    if not os.path.exists(f"{D}/yt-oauth.json"):
+        return {"status": "todo-no-code-route"}
+    res = _run_upload_module(
+        f"{D}/yt_upload.py",
+        ["--file", final_file,
+         "--title", item["post"]["title"],
+         "--description", item["post"]["description"],
+         "--tags", ",".join(_hashtags(item["post"]["description"]))],
+        report, "youtube")
+    st = res.get("status", "error")
+    if st == "uploaded":
+        return {"status": "uploaded", "video_id": res.get("video_id")}
+    if st == "NOT CONFIGURED":
+        return {"status": "todo-no-code-route"}
+    if st.startswith("QUOTA"):
+        report["notes"].append(
+            f"POST youtube {item['key']}: API daily quota spent — stays queued")
+        return {"status": "quota-queued"}
+    report["notes"].append(f"POST youtube {item['key']}: upload error {res}")
+    return {"status": "error", "detail": st}
 
 
 def post_tiktok(item, final_file, dry_run, report):
-    """TODO — no code route exists on this machine.
+    """TikTok upload via tt_upload.py (Content Posting API, direct
+    post) when tt-oauth.json is configured; otherwise queued as before.
+    Platform fact: unaudited TikTok apps can only post SELF_ONLY
+    (private) — public posting needs TikTok's app audit; the module
+    handles and reports that itself."""
+    if not os.path.exists(f"{D}/tt-oauth.json"):
+        return {"status": "todo-no-code-route"}
+    res = _run_upload_module(
+        f"{D}/tt_upload.py",
+        ["--file", final_file, "--title", item["post"]["title"]],
+        report, "tiktok")
+    st = res.get("status", "error")
+    if st == "uploaded":
+        return {"status": "uploaded", "publish_id": res.get("publish_id"),
+                "privacy_level": res.get("privacy_level")}
+    if st == "NOT CONFIGURED":
+        return {"status": "todo-no-code-route"}
+    if st.startswith("QUOTA"):
+        report["notes"].append(
+            f"POST tiktok {item['key']}: daily cap reached — stays queued")
+        return {"status": "quota-queued"}
+    report["notes"].append(f"POST tiktok {item['key']}: upload error {res}")
+    return {"status": "error", "detail": st}
 
-    TikTok uploads were likewise live-browser sessions (@aneel4667,
-    Google sign-in); no TikTok CLI/API uploader exists on disk
-    (verified 2026-12-30). See post_youtube.
-    """
-    return {"status": "todo-no-code-route"}
 
-
-def queue_for_agent_post(item, final_file, report):
-    """Append a finished, gate-passed video to e2e-post-queue.json so the
-    (browser-only) YouTube/TikTok step can never silently lose it."""
+def queue_for_agent_post(item, final_file, report, pending=("youtube", "tiktok")):
+    """Record a finished, gate-passed video in e2e-post-queue.json with
+    the platforms still pending, so no upload step can silently lose
+    it. An existing entry for the same file gets its pending list
+    refreshed (e.g. YouTube uploaded via API, TikTok still pending)."""
     qf = f"{D}/e2e-post-queue.json"
     q = []
     if os.path.exists(qf):
@@ -454,13 +511,17 @@ def queue_for_agent_post(item, final_file, report):
             q = json.load(open(qf))
         except Exception:
             q = []
-    if not any(e.get("file") == final_file for e in q):
-        q.append({"key": item["key"], "file": final_file,
-                  "title": item["post"]["title"],
-                  "description": item["post"]["description"],
-                  "queued_at": now_ct(),
-                  "pending": ["youtube", "tiktok"]})
-        json.dump(q, open(qf, "w"), indent=1)
+    for e in q:
+        if e.get("file") == final_file:
+            e["pending"] = list(pending)
+            json.dump(q, open(qf, "w"), indent=1)
+            return
+    q.append({"key": item["key"], "file": final_file,
+              "title": item["post"]["title"],
+              "description": item["post"]["description"],
+              "queued_at": now_ct(),
+              "pending": list(pending)})
+    json.dump(q, open(qf, "w"), indent=1)
 
 
 def ig_posts_captions():
@@ -655,11 +716,18 @@ def main():
             continue
         yt = post_youtube(item, final_file, dry, report)
         tt = post_tiktok(item, final_file, dry, report)
-        if yt["status"].startswith("todo") or tt["status"].startswith("todo"):
-            queue_for_agent_post(item, final_file, report)
+        if yt.get("status") == "uploaded":
+            report["posted"]["yt"].append(item["key"])
+        if tt.get("status") == "uploaded":
+            report["posted"]["tt"].append(item["key"])
+        pending = [name for name, res in (("youtube", yt), ("tiktok", tt))
+                   if res.get("status") != "uploaded"]
+        if pending:
+            queue_for_agent_post(item, final_file, report, pending=pending)
             report["notes"].append(
-                f"POST {item['key']}: YouTube/TikTok have no code route "
-                "(browser-only) — queued in e2e-post-queue.json")
+                f"POST {item['key']}: queued for {'/'.join(pending)} "
+                f"(yt={yt.get('status')}, tt={tt.get('status')}) "
+                "— see e2e-post-queue.json")
     if finished:
         report["posted"]["ig"] = post_instagram(finished, dry, report)
 
